@@ -5,7 +5,13 @@ import jwt from 'jsonwebtoken';
 import { EventEmitter } from 'events';
 import { app } from '../app.js';
 import { env } from '../config/env.js';
-import { realtimeService } from '../services/realtime.service.js';
+import {
+  realtimeService,
+  RealtimeService,
+  SSE_USER_CHANNEL,
+  SSE_PROJECT_CHANNEL,
+  type PubSubBus,
+} from '../services/realtime.service.js';
 import { supabase } from '../config/supabase.js';
 
 // Mock Stellar Addresses for testing
@@ -438,36 +444,167 @@ describe('🛡️ Participant Authorization & Real-Time Push Gateway (SSE)', () 
       expect(realtimeService.getStats().totalProjectConnections).toBe(0);
     });
 
-    it('supports query parameter token authentication for EventSource SSE connections', async () => {
+    it('authenticates EventSource SSE connections via single-use ?ticket= and rejects plaintext ?token=', async () => {
       const server = http.createServer(app);
       await new Promise<void>((resolve) => server.listen(0, resolve));
       const port = (server.address() as any).port;
 
-      await new Promise<void>((resolve, reject) => {
-        const req = http.get(
-          `http://127.0.0.1:${port}/api/notifications/stream/${CLIENT_ADDRESS}?token=${encodeURIComponent(clientToken)}`,
-          (res) => {
-            expect(res.statusCode).toBe(200);
-            expect(res.headers['content-type']).toContain('text/event-stream');
-            expect(res.headers['connection']).toBe('keep-alive');
-
-            res.on('data', (chunk) => {
-              const text = chunk.toString();
-              if (text.includes('event: connected')) {
-                req.destroy();
-                server.close(() => resolve());
-              }
-            });
-          }
+      try {
+        // Legacy plaintext ?token=<jwt> must be rejected (#362)
+        const legacyRes = await request(app).get(
+          `/api/notifications/stream/${CLIENT_ADDRESS}?token=${encodeURIComponent(clientToken)}`
         );
+        expect(legacyRes.status).toBe(401);
 
-        req.on('error', (err) => {
-          if ((err as any).code === 'ECONNRESET') {
-            return;
-          }
-          server.close(() => reject(err));
+        // Mint a single-use opaque ticket via POST /api/auth/sse-ticket
+        const ticketRes = await request(app)
+          .post('/api/auth/sse-ticket')
+          .set('Authorization', `Bearer ${clientToken}`);
+        expect(ticketRes.status).toBe(200);
+        expect(ticketRes.body.ticket).toBeTruthy();
+
+        const ticket = ticketRes.body.ticket;
+
+        // First connection with ?ticket= succeeds with 200 SSE stream
+        await new Promise<void>((resolve, reject) => {
+          const req = http.get(
+            `http://127.0.0.1:${port}/api/notifications/stream/${CLIENT_ADDRESS}?ticket=${encodeURIComponent(ticket)}`,
+            (res) => {
+              try {
+                expect(res.statusCode).toBe(200);
+                expect(res.headers['content-type']).toContain('text/event-stream');
+                expect(res.headers['connection']).toBe('keep-alive');
+              } catch (err) {
+                req.destroy();
+                reject(err);
+                return;
+              }
+
+              res.on('data', (chunk) => {
+                const text = chunk.toString();
+                if (text.includes('event: connected')) {
+                  req.destroy();
+                  resolve();
+                }
+              });
+            }
+          );
+
+          req.on('error', (err) => {
+            if ((err as any).code === 'ECONNRESET') {
+              return;
+            }
+            reject(err);
+          });
         });
+
+        // Reusing the same ticket must return 401 Unauthorized
+        const reuseRes = await request(app).get(
+          `/api/notifications/stream/${CLIENT_ADDRESS}?ticket=${encodeURIComponent(ticket)}`
+        );
+        expect(reuseRes.status).toBe(401);
+      } finally {
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
+    });
+
+    it('delivers user and project SSE broadcasts across two RealtimeService instances via Pub/Sub without duplicate echo (#361)', async () => {
+      // Shared in-memory Pub/Sub bus simulating Redis Pub/Sub across 2 Node replicas
+      const subscribers = new Map<string, Set<(msg: string) => void>>();
+      const publishedChannels: string[] = [];
+      const disconnectSpy = vi.fn();
+
+      function createMockBus(): PubSubBus {
+        return {
+          publish: (channel, message) => {
+            publishedChannels.push(channel);
+            const handlers = subscribers.get(channel);
+            if (handlers) {
+              for (const handler of handlers) {
+                handler(message);
+              }
+            }
+            return handlers ? handlers.size : 0;
+          },
+          subscribe: (channel, handler) => {
+            if (!subscribers.has(channel)) {
+              subscribers.set(channel, new Set());
+            }
+            subscribers.get(channel)!.add(handler);
+          },
+          unsubscribe: (channel, handler) => {
+            if (handler) {
+              subscribers.get(channel)?.delete(handler);
+            }
+          },
+          disconnect: disconnectSpy,
+        };
+      }
+
+      const instanceA = new RealtimeService({
+        instanceId: 'replica-A',
+        pubSub: createMockBus(),
       });
+      const instanceB = new RealtimeService({
+        instanceId: 'replica-B',
+        pubSub: createMockBus(),
+      });
+
+      try {
+        expect(instanceA.isPubSubEnabled()).toBe(true);
+        expect(instanceB.isPubSubEnabled()).toBe(true);
+
+        const clientOnA = createMockResponse();
+        const clientOnB = createMockResponse();
+        instanceA.registerUserStream(CLIENT_ADDRESS, clientOnA);
+        instanceB.registerUserStream(CLIENT_ADDRESS, clientOnB);
+
+        // Broadcast from Replica A -> must reach Client on B once AND Client on A exactly once (no echo)
+        instanceA.broadcastToUser(CLIENT_ADDRESS, 'notification', { id: 'cross-1', title: 'Escrow Funded' });
+
+        const aNotifs = clientOnA.getWrites().filter((w: string) => w.includes('event: notification'));
+        const bNotifs = clientOnB.getWrites().filter((w: string) => w.includes('event: notification'));
+        expect(aNotifs).toHaveLength(1);
+        expect(bNotifs).toHaveLength(1);
+        expect(bNotifs[0]).toContain('Escrow Funded');
+        expect(publishedChannels).toContain(SSE_USER_CHANNEL);
+
+        // Project stream cross-instance delivery
+        const projClientOnA = createMockResponse();
+        const projClientOnB = createMockResponse();
+        instanceA.registerProjectStream(PROJECT_ID, projClientOnA);
+        instanceB.registerProjectStream(PROJECT_ID, projClientOnB);
+
+        instanceB.broadcastToProject(PROJECT_ID, 'message', { id: 'msg-cross-1', content: 'Hello from B' });
+
+        const projAMsgs = projClientOnA.getWrites().filter((w: string) => w.includes('event: message'));
+        const projBMsgs = projClientOnB.getWrites().filter((w: string) => w.includes('event: message'));
+        expect(projAMsgs).toHaveLength(1);
+        expect(projBMsgs).toHaveLength(1);
+        expect(projAMsgs[0]).toContain('Hello from B');
+        expect(publishedChannels).toContain(SSE_PROJECT_CHANNEL);
+      } finally {
+        await instanceA.shutdown();
+        await instanceB.shutdown();
+      }
+
+      expect(disconnectSpy).toHaveBeenCalledTimes(2);
+      expect(subscribers.get(SSE_USER_CHANNEL)?.size ?? 0).toBe(0);
+      expect(subscribers.get(SSE_PROJECT_CHANNEL)?.size ?? 0).toBe(0);
+    });
+
+    it('operates identically in single-node in-memory mode when REDIS_URL is unset (#361)', async () => {
+      const localInstance = new RealtimeService({ autoConnectRedis: false });
+      try {
+        expect(localInstance.isPubSubEnabled()).toBe(false);
+        const mockRes = createMockResponse();
+        localInstance.registerUserStream(CLIENT_ADDRESS, mockRes);
+        const sent = localInstance.broadcastToUser(CLIENT_ADDRESS, 'notification', { id: 'local-1' });
+        expect(sent).toBe(1);
+        expect(mockRes.getWrites().filter((w: string) => w.includes('event: notification'))).toHaveLength(1);
+      } finally {
+        await localInstance.shutdown();
+      }
     });
   });
 });

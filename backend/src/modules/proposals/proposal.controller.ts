@@ -6,7 +6,7 @@ import {
   proposalSchema,
   updateProposalStatusSchema,
 } from '../../shared/utils/validators.js';
-import { createNotification } from '../notifications/notification.service.js';
+import { buildProjectLink, createNotification } from '../notifications/notification.service.js';
 import { AuthenticatedRequest } from '../../shared/middleware/auth.js';
 import { auditDenied, sameAddress } from '../../shared/utils/projectAccess.js';
 import { normalizeStellarAddress } from '../../shared/utils/validators.js';
@@ -76,7 +76,7 @@ export const createProposal = async (req: Request, res: Response): Promise<any> 
             type: 'proposal_received',
             title: 'New Proposal Received',
             message: `Freelancer ${shortFreelancer} submitted a proposal for '${projectTitle}'.`,
-            link: `/projects?id=${project_id}`,
+            link: buildProjectLink(project_id),
           });
         }
       } catch (notifyErr) {
@@ -241,7 +241,7 @@ export const updateProposalStatus = async (req: Request, res: Response): Promise
             message: isAccepted
               ? `Your proposal for '${projectTitle}' was accepted! You are now assigned to this project.`
               : `Your proposal for '${projectTitle}' was not selected.`,
-            link: `/projects?id=${updated.project_id}`,
+            link: buildProjectLink(updated.project_id),
           });
         } catch (notifyErr) {
           logger.error('Failed to send proposal update notification:', notifyErr);
@@ -462,7 +462,7 @@ export const counterOfferProposal = async (req: AuthenticatedRequest, res: Respo
           type: 'counter_offer_received',
           title: 'Counter-Offer Received 🤝',
           message: `New terms were proposed for '${projectTitle}': ${counterOffer.total} total. Review and accept, decline, or re-counter.`,
-          link: `/projects?id=${proposal.project_id}`,
+          link: buildProjectLink(proposal.project_id),
         }).catch((notifyErr) => logger.error('Counter-offer notification failed:', notifyErr));
       }
 
@@ -576,7 +576,7 @@ export const counterOfferProposal = async (req: AuthenticatedRequest, res: Respo
           type: 'counter_offer_accepted',
           title: 'Counter-Offer Accepted 🎉',
           message: `The revised terms for '${projectTitle}' were accepted and locked into the project.`,
-          link: `/projects?id=${proposal.project_id}`,
+          link: buildProjectLink(proposal.project_id),
         }).catch((notifyErr) => logger.error('Counter-offer acceptance notification failed:', notifyErr));
       }
 
@@ -608,7 +608,7 @@ export const counterOfferProposal = async (req: AuthenticatedRequest, res: Respo
         type: 'counter_offer_declined',
         title: 'Counter-Offer Declined',
         message: `The revised terms for '${projectTitle}' were declined. The original proposal remains active.`,
-        link: `/projects?id=${proposal.project_id}`,
+        link: buildProjectLink(proposal.project_id),
       }).catch((notifyErr) => logger.error('Counter-offer decline notification failed:', notifyErr));
     }
 

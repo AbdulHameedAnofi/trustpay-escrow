@@ -319,3 +319,26 @@ export const logout = (req: Request, res: Response) => {
   });
   return res.status(200).json({ message: 'Logged out successfully' });
 };
+
+/**
+ * 5. POST /api/auth/sse-ticket
+ * Issues a 30-second single-use opaque ticket bound to the authenticated user's Stellar address
+ * for browser EventSource SSE connections without leaking JWTs into URLs or logs (#362).
+ */
+export const createSseTicket = async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    if (!req.user?.stellar_address) {
+      return res.status(401).json({ error: 'Authentication required' });
+    }
+
+    const { ticket, expiresIn } = await issueSseTicket(req.user);
+
+    return res.status(200).json({
+      ticket,
+      expires_in: expiresIn,
+    });
+  } catch (err: any) {
+    logger.error(`Error issuing SSE stream ticket: ${err.message}`);
+    return res.status(500).json({ error: 'Failed to issue SSE stream ticket' });
+  }
+};

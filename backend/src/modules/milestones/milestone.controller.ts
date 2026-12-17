@@ -1,12 +1,13 @@
 import { Response } from 'express';
 import { supabase } from '../../config/supabase.js';
 import { logger } from '../../shared/utils/logger.js';
+import { sendServerError } from '../../shared/utils/errors.js';
 import {
   milestoneArraySchema,
   updateMilestoneStatusSchema,
   requestRevisionSchema,
 } from '../../shared/utils/validators.js';
-import { createNotification } from '../notifications/notification.service.js';
+import { buildProjectLink, createNotification } from '../notifications/notification.service.js';
 import { AuthenticatedRequest } from '../../shared/middleware/auth.js';
 import {
   auditDenied,
@@ -144,14 +145,10 @@ export const createMilestone = async (req: AuthenticatedRequest, res: Response):
       status: 'pending'
     }));
 
-    const { data, error } = await supabase
-      .from('milestones')
-      .insert(milestonesToInsert)
-      .select();
+    const { data, error } = await milestoneRepository.createMany(milestonesToInsert);
 
     if (error) {
-      logger.error('Error inserting milestones to Supabase:', error);
-      return res.status(500).json({ error: 'Failed to create milestones', details: error });
+      return sendServerError(res, 'Failed to create milestones', error, error);
     }
 
     return res.status(201).json({ message: 'Milestones created successfully', milestones: data });
@@ -273,7 +270,7 @@ export const updateMilestoneStatus = async (req: AuthenticatedRequest, res: Resp
             type: 'milestone_submitted',
             title: 'Milestone Submitted for Review',
             message: `Milestone '${updated.title}' for project '${projectTitle}' was submitted for review. Deliverable hash: ${deliverable_hash || 'Recorded'}.`,
-            link: `/projects?id=${updated.project_id}`,
+            link: buildProjectLink(updated.project_id),
           });
         } else if (status === 'in_revision' && freelancerAddress) {
           await createNotification({
@@ -283,7 +280,7 @@ export const updateMilestoneStatus = async (req: AuthenticatedRequest, res: Resp
             type: 'revision_requested',
             title: 'Revision Requested on Milestone 🔄',
             message: `A revision was requested for milestone '${updated.title}'. Note: ${revision_note || 'Please review feedback.'}`,
-            link: `/projects?id=${updated.project_id}`,
+            link: buildProjectLink(updated.project_id),
           });
         } else if (status === 'approved' && freelancerAddress) {
           await createNotification({
@@ -293,7 +290,7 @@ export const updateMilestoneStatus = async (req: AuthenticatedRequest, res: Resp
             type: 'milestone_approved',
             title: 'Milestone Approved! 💰',
             message: `Milestone '${updated.title}' for project '${projectTitle}' was approved and funds released!`,
-            link: `/projects?id=${updated.project_id}`,
+            link: buildProjectLink(updated.project_id),
           });
         }
       } catch (notifyErr) {
@@ -385,7 +382,7 @@ export const requestRevision = async (req: AuthenticatedRequest, res: Response):
         type: 'revision_requested',
         title: 'Revision Requested on Milestone 🔄',
         message: `A formal revision was requested for '${milestone.title}'. Revisions remaining: ${newRemaining}. Note: ${revision_note}`,
-        link: `/projects?id=${milestone.project_id}`,
+        link: buildProjectLink(milestone.project_id),
       }).catch((notifyErr) => logger.error('Error sending revision notification:', notifyErr));
     }
 

@@ -224,7 +224,7 @@ The Soroban contract (`contracts/trustpay-escrow/src/lib.rs`) exposes the follow
 
 ## Database Migrations Summary
 
-The Supabase database tracks off-chain metadata across 9 structured migrations:
+The Supabase database tracks off-chain metadata across structured migrations, including:
 
 - `0000_initial_schema.sql`: Primary `users`, `projects`, and `milestones` tables.
 - `0002_multi_role_capabilities.sql`: Adds `is_client` and `is_freelancer` flags to support unified identity logins.
@@ -235,6 +235,7 @@ The Supabase database tracks off-chain metadata across 9 structured migrations:
 - `0007_timelock_reminders.sql`: Tracks automated reminder dispatch state.
 - `0008_multi_token_support.sql`: Enables multi-token asset selection for escrow settlement.
 - `0009_yield_feature.sql`: Persists yield settings and accrued interest metrics.
+- `0013_indexer_disputes_reviews.sql`: Adds the indexer cursor, dispute evidence and reviews, and allows `cancelled` projects and `in_revision` milestones.
 
 ---
 

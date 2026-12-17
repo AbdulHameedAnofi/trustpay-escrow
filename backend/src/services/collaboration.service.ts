@@ -1,17 +1,80 @@
+import { randomUUID } from 'crypto';
 import type { IncomingMessage, Server } from 'http';
 import type { Duplex } from 'stream';
+import type { Redis } from 'ioredis';
 import { WebSocketServer, WebSocket } from 'ws';
 import * as Y from 'yjs';
 import * as decoding from 'lib0/decoding';
 import * as encoding from 'lib0/encoding';
 import * as syncProtocol from 'y-protocols/sync';
 import * as awarenessProtocol from 'y-protocols/awareness';
+import { env } from '../config/env.js';
+import { redisCache } from '../config/redis.js';
 import { logger } from '../shared/utils/logger.js';
 
 const MESSAGE_SYNC = 0;
 const MESSAGE_AWARENESS = 1;
 const MESSAGE_QUERY_AWARENESS = 2;
 const ROOM_PATH = /^\/collab\/([A-Za-z0-9_-]{1,128})$/;
+export const COLLAB_SYNC_CHANNEL = 'trustpay:collab:sync';
+const REMOTE_PUBSUB_ORIGIN = Symbol('collab-remote-pubsub');
+
+interface CollabEnvelope {
+  instanceId: string;
+  roomId: string;
+  updateBase64: string;
+}
+
+const collabInstanceId = randomUUID();
+let collabSubscriber: Redis | null = null;
+
+function ensureCollabBackplane(): void {
+  if (collabSubscriber || !env.redisUrl) return;
+  const sub = redisCache.createSubscriberClient();
+  if (!sub) return;
+  collabSubscriber = sub;
+
+  sub.on('message', (channel: string, raw: string) => {
+    if (channel !== COLLAB_SYNC_CHANNEL) return;
+    try {
+      const envPayload = JSON.parse(raw) as CollabEnvelope;
+      if (!envPayload || envPayload.instanceId === collabInstanceId) return;
+      const room = rooms.get(envPayload.roomId);
+      if (!room) return;
+      const update = new Uint8Array(Buffer.from(envPayload.updateBase64, 'base64'));
+      Y.applyUpdate(room.doc, update, REMOTE_PUBSUB_ORIGIN);
+    } catch (err: any) {
+      logger.warn(`[Collaboration] Failed to apply remote Pub/Sub Yjs update: ${err?.message || err}`);
+    }
+  });
+
+  sub
+    .connect()
+    .then(() => sub.subscribe(COLLAB_SYNC_CHANNEL))
+    .catch((err: any) => {
+      logger.warn(`[Collaboration] Failed to connect Redis Pub/Sub subscriber: ${err?.message || err}`);
+    });
+}
+
+export async function shutdownCollaboration(): Promise<void> {
+  if (collabSubscriber) {
+    const sub = collabSubscriber;
+    collabSubscriber = null;
+    try {
+      if (sub.status === 'ready') {
+        await sub.unsubscribe(COLLAB_SYNC_CHANNEL);
+      }
+      await sub.quit();
+    } catch {
+      sub.disconnect();
+    }
+  }
+  for (const room of rooms.values()) {
+    room.awareness.destroy();
+    room.doc.destroy();
+  }
+  rooms.clear();
+}
 
 interface CollaborationRoom {
   doc: Y.Doc;
@@ -37,6 +100,16 @@ function getRoom(roomId: string): CollaborationRoom {
     room.clients.forEach((client) => {
       if (client !== origin && client.readyState === WebSocket.OPEN) client.send(payload);
     });
+
+    // Bridge local Yjs updates to peer replicas without echoing remote updates
+    if (origin !== REMOTE_PUBSUB_ORIGIN && redisCache.isReady()) {
+      const envelope: CollabEnvelope = {
+        instanceId: collabInstanceId,
+        roomId,
+        updateBase64: Buffer.from(update).toString('base64'),
+      };
+      redisCache.publish(COLLAB_SYNC_CHANNEL, JSON.stringify(envelope)).catch(() => {});
+    }
   });
 
   awareness.on('update', ({ added, updated, removed }: { added: number[]; updated: number[]; removed: number[] }, origin: unknown) => {
@@ -130,6 +203,7 @@ function handleConnection(ws: WebSocket, roomId: string) {
 }
 
 export function attachCollaborationWebSocket(server: Server): WebSocketServer {
+  ensureCollabBackplane();
   const wss = new WebSocketServer({ noServer: true });
 
   server.on('upgrade', (req: IncomingMessage, socket: Duplex, head: Buffer) => {

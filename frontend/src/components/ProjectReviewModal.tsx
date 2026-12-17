@@ -3,10 +3,9 @@
 import React, { useState, useCallback, useId, useRef, useEffect } from 'react';
 import { useEscapeKey } from '@/hooks/useEscapeKey';
 import { useWalletStore } from '@/store/walletStore';
-import { signTransaction, isConnected } from '@stellar/freighter-api';
 import { toast } from 'sonner';
-import { TransactionBuilder, Networks, Operation } from '@stellar/stellar-sdk';
 import { useFocusTrap } from '@/hooks/useFocusTrap';
+import { signReview } from '@/lib/reviewSignature';
 import { announcePolite } from '@/components/a11y/LiveAnnouncer';
 import type { ProjectReview } from '@/types';
 
@@ -27,7 +26,7 @@ export interface ProjectReviewModalProps {
   reviewerAddress?: string;
   revieweeRole?: 'client' | 'freelancer';
   reviewerRole?: 'client' | 'freelancer';
-  onSubmit?: (review: ReviewData & { signature: string; reviewerAddress: string }) => Promise<void>;
+  onSubmit?: (review: ReviewData & { signature?: string; reviewerAddress: string }) => Promise<void>;
   onSubmitReview?: (review: ProjectReview) => void;
 }
 
@@ -49,8 +48,6 @@ export const RATING_CATEGORIES = [
   { key: 'communication', label: 'Communication', description: 'Responsiveness, clarity, proactive updates' },
   { key: 'timeliness', label: 'Adherence to Deadlines', description: 'On-time delivery, milestone punctuality' },
 ];
-
-const STELLAR_NETWORK_PASSPHRASE = process.env.NEXT_PUBLIC_STELLAR_NETWORK_PASSPHRASE || Networks.TESTNET;
 
 async function hashString(str: string): Promise<string> {
   if (typeof window !== 'undefined' && window.crypto?.subtle) {
@@ -139,21 +136,20 @@ export function ProjectReviewModal({
         quality: ratings.quality,
         communication: ratings.communication,
         timeliness: ratings.timeliness,
-        testimonial,
+        testimonial: testimonial.trim(),
         skills: selectedSkills,
       };
 
-      let signature = 'mock-signature';
-      try {
-        const signResult = await signTransaction('test-xdr', {
-          networkPassphrase: STELLAR_NETWORK_PASSPHRASE,
-        });
-        if (typeof signResult === 'string') {
-          signature = signResult;
-        }
-      } catch (err) {
-        console.warn('Freighter signing fallback:', err);
-      }
+      const signature = revieweeAddress
+        ? await signReview({
+            projectId,
+            reviewer: effectiveReviewerAddress,
+            reviewee: revieweeAddress,
+            rating: Number(((ratings.quality + ratings.communication + ratings.timeliness) / 3).toFixed(1)),
+            comment: reviewPayload.testimonial,
+            skills: selectedSkills,
+          })
+        : undefined;
       setSigning(false);
 
       if (onSubmit) {

@@ -43,7 +43,7 @@ model Project {
   clientId            String?       @map("client_id") @db.Uuid
   freelancerId        String?       @map("freelancer_id") @db.Uuid
   arbiterId           String?       @map("arbiter_id") @db.Uuid
-  status              String?       @default("draft") // draft | in_progress | completed | disputed
+  status              String?       @default("draft") // draft | open | in_progress | disputed | completed | cancelled
   budget              Decimal       @db.Decimal
   deadline            DateTime?     @db.Timestamptz
   visibility          String?       @default("public")
@@ -68,6 +68,7 @@ model Project {
   proposals     Proposal[]
   notifications Notification[]
   messages      Message[]
+  reviews       Review[]
 
   @@map("projects")
 }
@@ -82,9 +83,10 @@ model Milestone {
   title           String
   description     String?
   amount          Decimal   @db.Decimal
-  status          String?   @default("pending") // pending | submitted | approved | disputed
+  status          String?   @default("pending") // pending | submitted | in_revision | approved | disputed
   dueDate         DateTime? @map("due_date") @db.Timestamptz
   revisionLimit   Int?      @default(0) @map("revision_limit")
+  revisionsRemaining Int?   @map("revisions_remaining")
   deliverableType String?   @map("deliverable_type")
   submittedAt     DateTime? @map("submitted_at") @db.Timestamptz
   autoReleaseAt   DateTime? @map("auto_release_at") @db.Timestamptz
@@ -105,19 +107,43 @@ model Milestone {
 model Dispute {
   id                String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   projectId         String    @map("project_id") @db.Uuid
-  milestoneId       String    @map("milestone_id") @db.Uuid
+  milestoneId       String?   @map("milestone_id") @db.Uuid // null = whole-project dispute
   raisedBy          String    @map("raised_by")
   reason            String
   status            String?   @default("open") // open | resolved
   resolutionDetails String?   @map("resolution_details")
+  resolvedBy        String?   @map("resolved_by") // arbiter address, or 'on-chain' when settled by the indexer
+  resolvedAt        DateTime? @map("resolved_at") @db.Timestamptz
   createdAt         DateTime  @default(now()) @map("created_at") @db.Timestamptz
 
   // Relations
   project   Project   @relation(fields: [projectId], references: [id], onDelete: Cascade)
-  milestone Milestone @relation(fields: [milestoneId], references: [id], onDelete: Cascade)
+  milestone Milestone? @relation(fields: [milestoneId], references: [id], onDelete: Cascade)
   raiser    User      @relation("UserDisputes", fields: [raisedBy], references: [stellarAddress])
+  evidence  DisputeEvidence[]
 
+  // A partial unique index (one open dispute per project) lives in supabase/migrations/0013.
+  @@index([projectId], map: "idx_disputes_project_id")
+  @@index([status, createdAt(sort: Desc)], map: "idx_disputes_status")
   @@map("disputes")
+}
+
+model DisputeEvidence {
+  id          String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  disputeId   String   @map("dispute_id") @db.Uuid
+  submittedBy String   @map("submitted_by")
+  fileName    String   @map("file_name")
+  fileUrl     String   @map("file_url")
+  fileType    String?  @map("file_type")
+  fileSize    BigInt?  @map("file_size")
+  contentHash String?  @map("content_hash")
+  description String?
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  dispute Dispute @relation(fields: [disputeId], references: [id], onDelete: Cascade)
+
+  @@index([disputeId], map: "idx_dispute_evidence_dispute_id")
+  @@map("dispute_evidence")
 }
 
 // ==============================================================================
@@ -225,10 +251,35 @@ model ProcessedEvent {
 // ==============================================================================
 // 10. Indexer Cursor State Model (Ledger Progress Tracking)
 // ==============================================================================
+// lastLedger is the last ledger whose events were all processed; polling resumes at lastLedger + 1.
 model IndexerState {
   id         String    @id @default("soroban_escrow_indexer")
   lastLedger BigInt    @default(0) @map("last_ledger")
   updatedAt  DateTime  @updatedAt @map("updated_at") @db.Timestamptz
 
   @@map("indexer_state")
+}
+
+// ==============================================================================
+// 11. Reviews Model (mutual, optionally signed, one per participant per project)
+// ==============================================================================
+model Review {
+  id                  String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  projectId           String   @map("project_id") @db.Uuid
+  reviewerAddress     String   @map("reviewer_address")
+  revieweeAddress     String   @map("reviewee_address")
+  rating              Decimal  @db.Decimal(2, 1) // 1..5
+  qualityRating       Int?     @map("quality_rating")
+  communicationRating Int?     @map("communication_rating")
+  timelinessRating    Int?     @map("timeliness_rating")
+  comment             String?
+  skills              String[] @default([])
+  signature           String?  // Ed25519 signature over the canonical review payload
+  createdAt           DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  project Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+
+  @@unique([projectId, reviewerAddress], map: "uq_reviews_project_reviewer")
+  @@index([revieweeAddress], map: "idx_reviews_reviewee")
+  @@map("reviews")
 }

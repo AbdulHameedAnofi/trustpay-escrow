@@ -6,6 +6,8 @@ import morgan from 'morgan';
 import cookieParser from 'cookie-parser';
 
 import { logger, stream } from './shared/utils/logger.js';
+import { correlationMiddleware, getRequestId } from './shared/middleware/correlation.js';
+import { AppError } from './shared/utils/errors.js';
 import analyticsRouter from './modules/analytics/analytics.routes.js';
 import authRouter from './modules/auth/auth.routes.js';
 import projectsRouter from './modules/projects/project.routes.js';
@@ -14,6 +16,7 @@ import usersRouter from './modules/users/user.routes.js';
 import proposalsRouter from './modules/proposals/proposal.routes.js';
 import notificationsRouter from './modules/notifications/notification.routes.js';
 import messageRouter from './modules/messages/message.router.js';
+import disputesRouter from './modules/disputes/dispute.routes.js';
 import { redisCache } from './config/redis.js';
 import { prisma } from './config/prisma.js';
 import { env } from './config/env.js';
@@ -21,23 +24,32 @@ import { defaultIndexer } from './services/indexer.service.js';
 import { realtimeService } from './services/realtime.service.js';
 
 export const app = express();
+app.set('trust proxy', 1);
 
 const corsOptions = {
   origin: ['http://localhost:3000', 'http://127.0.0.1:3000', 'http://localhost:3001', 'http://127.0.0.1:3001'],
   methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-  allowedHeaders: ['Content-Type', 'Authorization'],
+  allowedHeaders: ['Content-Type', 'Authorization', 'X-Request-Id'],
   credentials: true,
 };
 
+app.use(correlationMiddleware);
 app.use(cors(corsOptions));
 app.use(cookieParser());
-app.use(morgan('combined', { stream }));
+app.use(morgan(MORGAN_REDACTED_COMBINED, { stream }));
 app.use(helmet());
 
 const limiter = rateLimit({
   windowMs: 15 * 60 * 1000,
-  max: 100,
+  max: 300,
   message: 'Too many requests from this IP, please try again after 15 minutes',
+  standardHeaders: true,
+  legacyHeaders: false,
+});
+
+const authLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 30,
   standardHeaders: true,
   legacyHeaders: false,
 });
@@ -48,12 +60,13 @@ app.use(express.urlencoded({ limit: '50mb', extended: true }));
 
 // Feature Domain Module Routes
 app.use('/api/analytics', analyticsRouter);
-app.use('/api/auth', authRouter);
+app.use('/api/auth', authLimiter, authRouter);
 app.use('/api/projects', projectsRouter);
 app.use('/api/milestones', milestonesRouter);
 app.use('/api/users', usersRouter);
 app.use('/api/proposals', proposalsRouter);
 app.use('/api/notifications', notificationsRouter);
+app.use('/api/disputes', disputesRouter);
 app.use('/api', messageRouter);
 
 // Health Check Endpoint (fast liveness)
@@ -123,10 +136,32 @@ app.get('/health/ready', async (_req, res) => {
 
 // Centralized Catch-All Error Handler Middleware
 app.use((err: any, req: express.Request, res: express.Response, next: express.NextFunction) => {
-  logger.error(`Unhandled error: ${err.message}`, { stack: err.stack });
-  const statusCode = err.status || err.statusCode || 500;
-  res.status(statusCode).json({
+  const requestId = getRequestId();
+  const statusCode = err instanceof AppError ? err.statusCode : err.status || err.statusCode || 500;
+  logger.error(`Unhandled error: ${err.message}`, {
+    requestId,
+    statusCode,
+    stack: err.stack,
+  });
+
+  if (statusCode < 500) {
+    return res.status(statusCode).json({
+      error: err.message || 'Bad request',
+      ...(err.details !== undefined ? { details: err.details } : {}),
+      ...(requestId ? { requestId } : {}),
+    });
+  }
+
+  if (process.env.NODE_ENV === 'production') {
+    return res.status(statusCode).json({
+      error: 'Internal server error',
+      ...(requestId ? { requestId } : {}),
+    });
+  }
+
+  return res.status(statusCode).json({
     error: err.message || 'Something went wrong on the server!',
-    details: err.type || err.name || 'ServerError'
+    details: err.type || err.name || 'ServerError',
+    ...(requestId ? { requestId } : {}),
   });
 });

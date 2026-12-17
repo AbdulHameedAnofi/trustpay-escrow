@@ -118,18 +118,110 @@ export const redisCache = {
       });
 
       const keysToDelete: string[] = [];
-      stream.on('data', (resultKeys: string[]) => {
-        keysToDelete.push(...resultKeys);
-      });
-
-      stream.on('end', async () => {
-        if (keysToDelete.length > 0 && client) {
-          await client.del(...keysToDelete);
-          logger.debug(`[Redis] Invalidated ${keysToDelete.length} keys matching pattern: ${pattern}`);
-        }
+      await new Promise<void>((resolve, reject) => {
+        stream.on('data', (resultKeys: string[]) => {
+          keysToDelete.push(...resultKeys);
+        });
+        stream.on('error', reject);
+        stream.on('end', async () => {
+          try {
+            if (keysToDelete.length > 0 && client) {
+              await client.del(...keysToDelete);
+              logger.debug(`[Redis] Invalidated ${keysToDelete.length} keys matching pattern: ${pattern}`);
+            }
+            resolve();
+          } catch (error) {
+            reject(error);
+          }
+        });
       });
     } catch (err: any) {
       logger.warn(`[Redis] delByPattern error for pattern ${pattern}: ${err.message}`);
+    }
+  },
+
+  /**
+   * Atomically moves `key` to `toValue` if its current value is one of `fromValues`, keeping the
+   * remaining TTL. Runs as a single Lua script so concurrent callers cannot both succeed.
+   *
+   * Returns `{ swapped, previous }` (previous is null when the key does not exist), or `undefined`
+   * when Redis is unavailable so callers can fall back to another store.
+   */
+  async compareAndSwap(
+    key: string,
+    fromValues: string[],
+    toValue: string
+  ): Promise<{ swapped: boolean; previous: string | null } | undefined> {
+    if (!this.isReady() || !client) return undefined;
+    try {
+      const result = (await client.eval(
+        COMPARE_AND_SWAP_SCRIPT,
+        1,
+        key,
+        toValue,
+        ...fromValues
+      )) as [number, string];
+      const [swapped, previous] = result;
+      return { swapped: swapped === 1, previous: previous === '' ? null : previous };
+    } catch (err: any) {
+      logger.warn(`[Redis] compareAndSwap error for key ${key}: ${err.message}`);
+      return undefined;
+    }
+  },
+
+  /**
+   * Atomically fetches and deletes `key` in a single Lua script so single-use tickets
+   * cannot be redeemed twice concurrently. Returns `undefined` if Redis is unavailable.
+   */
+  async getAndDelete(key: string): Promise<string | null | undefined> {
+    if (!this.isReady() || !client) return undefined;
+    try {
+      const result = await client.eval(GET_AND_DELETE_SCRIPT, 1, key);
+      return result === null || result === undefined ? null : String(result);
+    } catch (err: any) {
+      logger.warn(`[Redis] getAndDelete error for key ${key}: ${err.message}`);
+      return undefined;
+    }
+  },
+
+  /**
+   * Publishes a message to a Redis Pub/Sub channel when connected.
+   */
+  async publish(channel: string, message: string): Promise<number> {
+    if (!this.isReady() || !client) return 0;
+    try {
+      return await client.publish(channel, message);
+    } catch (err: any) {
+      logger.warn(`[Redis] PUBLISH error on channel ${channel}: ${err.message}`);
+      return 0;
+    }
+  },
+
+  /**
+   * Creates a dedicated Redis connection for Pub/Sub subscriptions.
+   * Returns null when REDIS_URL is not configured.
+   */
+  createSubscriberClient(): Redis | null {
+    if (!env.redisUrl) return null;
+    try {
+      const sub = new Redis(env.redisUrl, {
+        lazyConnect: true,
+        maxRetriesPerRequest: 2,
+        retryStrategy: (times) => {
+          if (times > 3) {
+            logger.warn(`[Redis:Sub] Connection retry limit reached (${times}). Pausing retries.`);
+            return null;
+          }
+          return Math.min(times * 500, 2000);
+        },
+      });
+      sub.on('error', (err) => {
+        logger.warn(`[Redis:Sub] Subscriber connection error: ${err.message}`);
+      });
+      return sub;
+    } catch (err: any) {
+      logger.warn(`[Redis:Sub] Failed to create subscriber client: ${err.message}`);
+      return null;
     }
   },
 

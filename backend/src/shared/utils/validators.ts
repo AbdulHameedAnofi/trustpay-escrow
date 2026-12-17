@@ -229,3 +229,59 @@ export const counterOfferSchema = z.object({
 });
 
 export type CounterOfferData = z.infer<typeof counterOfferSchema>;
+
+const starRating = z.number().int().min(1, 'Ratings must be between 1 and 5').max(5, 'Ratings must be between 1 and 5');
+export const MAX_REVIEW_COMMENT_LENGTH = 2000;
+
+/**
+ * Accepts either an overall `rating`, or the three category scores sent by the review modal, in
+ * which case the overall rating is their mean. `testimonial` is the modal's name for `comment`.
+ */
+export const reviewSchema = z
+  .object({
+    rating: starRating.optional(),
+    quality: starRating.optional(),
+    communication: starRating.optional(),
+    timeliness: starRating.optional(),
+    comment: z.string().trim().max(MAX_REVIEW_COMMENT_LENGTH, 'Comment is too long').optional(),
+    testimonial: z.string().trim().max(MAX_REVIEW_COMMENT_LENGTH, 'Comment is too long').optional(),
+    skills: z.array(z.string().trim().min(1).max(60)).max(20).optional().default([]),
+    signature: z.string().trim().min(1).max(256).optional(),
+  })
+  .refine(
+    (r) =>
+      r.rating !== undefined ||
+      (r.quality !== undefined && r.communication !== undefined && r.timeliness !== undefined),
+    { message: 'Provide rating, or all of quality, communication and timeliness', path: ['rating'] }
+  );
+
+export type ReviewFormData = z.infer<typeof reviewSchema>;
+
+export const createDisputeSchema = z.object({
+  project_id: z.string().min(1, 'project_id is required'),
+  /** Omit to dispute the project as a whole. */
+  milestone_id: z.string().min(1).optional(),
+  reason: z.string().trim().min(10, 'Reason must be at least 10 characters').max(5000, 'Reason is too long'),
+});
+
+export const disputeEvidenceSchema = z.object({
+  file_name: z.string().trim().min(1, 'file_name is required').max(255),
+  // Only link schemes that are safe to render; rejects javascript:, data:, etc.
+  file_url: z
+    .string()
+    .trim()
+    .max(2048)
+    .regex(/^(https?|ipfs):\/\/\S+$/i, 'file_url must be an http(s):// or ipfs:// URL'),
+  file_type: z.string().trim().max(100).optional(),
+  file_size: z.number().int().nonnegative().optional(),
+  content_hash: z.string().trim().max(128).optional(),
+  description: z.string().trim().max(2000).optional(),
+});
+
+export const resolveDisputeSchema = z.object({
+  resolution_details: z
+    .string()
+    .trim()
+    .min(10, 'resolution_details must be at least 10 characters')
+    .max(5000, 'resolution_details is too long'),
+});

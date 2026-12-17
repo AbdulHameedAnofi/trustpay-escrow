@@ -4,13 +4,41 @@ import { env } from './config/env.js';
 import { logger } from './shared/utils/logger.js';
 import { startAutoReleaseWorker } from './modules/auto-release/autoRelease.service.js';
 import { startIndexerWorker } from './services/indexer.service.js';
+import { stopIndexerWorker } from './services/indexer.service.js';
 import { attachCollaborationWebSocket } from './services/collaboration.service.js';
+import { realtimeService } from './services/realtime.service.js';
+import { redisCache } from './config/redis.js';
+import { disconnectPrisma } from './config/prisma.js';
 
 const server = createServer(app);
-attachCollaborationWebSocket(server);
+const collaborationWebSocket = attachCollaborationWebSocket(server);
+let autoReleaseTimer: NodeJS.Timeout | undefined;
+let shuttingDown = false;
 
 server.listen(env.port, () => {
   logger.info(`Server listening on port ${env.port} in ${env.nodeEnv} mode (Modular Domain Architecture)`);
-  startAutoReleaseWorker();
+  autoReleaseTimer = startAutoReleaseWorker();
   startIndexerWorker();
 });
+
+async function shutdown(signal: string): Promise<void> {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  logger.info(`Received ${signal}; beginning graceful shutdown`);
+  if (autoReleaseTimer) clearInterval(autoReleaseTimer);
+  stopIndexerWorker();
+  realtimeService.stopHeartbeat();
+  collaborationWebSocket.close();
+  await new Promise<void>((resolve) => server.close(() => resolve()));
+  await redisCache.disconnect();
+  await disconnectPrisma();
+}
+
+for (const signal of ['SIGTERM', 'SIGINT'] as const) {
+  process.once(signal, () => {
+    shutdown(signal).catch((error) => {
+      logger.error(`Graceful shutdown failed: ${error instanceof Error ? error.message : String(error)}`);
+      process.exitCode = 1;
+    });
+  });
+}

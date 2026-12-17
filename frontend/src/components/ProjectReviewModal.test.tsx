@@ -3,7 +3,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, act, waitFor } from '@testing-library/react';
 import { ProjectReviewModal } from './ProjectReviewModal';
 import { useWalletStore } from '@/store/walletStore';
-import { signTransaction } from '@stellar/freighter-api';
+import { signMessage } from '@stellar/freighter-api';
 
 // Mock dependencies
 vi.mock('@/hooks/useEscapeKey', () => ({
@@ -15,8 +15,7 @@ vi.mock('@/store/walletStore', () => ({
 }));
 
 vi.mock('@stellar/freighter-api', () => ({
-  signTransaction: vi.fn(),
-  isConnected: vi.fn().mockResolvedValue(true),
+  signMessage: vi.fn(),
 }));
 
 vi.mock('sonner', () => ({
@@ -120,7 +119,7 @@ describe('ProjectReviewModal', () => {
     fireEvent.click(screen.getAllByRole('radio', { name: /timeliness/i })[2]);
 
     // Mock the signing process
-    (signTransaction as any).mockResolvedValue('signed-xdr');
+    (signMessage as any).mockResolvedValue({ signedMessage: 'c2lnbmVk', signerAddress: mockAddress });
 
     fireEvent.click(screen.getByText('Submit Signed Review'));
 
@@ -128,6 +127,29 @@ describe('ProjectReviewModal', () => {
       expect(screen.getByText('Review Submitted!')).toBeInTheDocument();
       expect(screen.getByText('Your signed review has been recorded on Stellar.')).toBeInTheDocument();
     });
+
+    expect(JSON.parse((signMessage as any).mock.calls[0][0])).toEqual({
+      project_id: 'proj-123',
+      reviewer: mockAddress,
+      reviewee: mockProps.revieweeAddress,
+      rating: 4,
+      comment: '',
+      skills: [],
+    });
+    expect(mockProps.onSubmit).toHaveBeenCalledWith(expect.objectContaining({ signature: 'c2lnbmVk' }));
+  });
+
+  it('submits without a signature when the wallet declines to sign', async () => {
+    (signMessage as any).mockResolvedValue({ signedMessage: null, error: { code: -4, message: 'declined' } });
+    render(<ProjectReviewModal {...mockProps} />);
+
+    fireEvent.click(screen.getAllByRole('radio', { name: /quality/i })[4]);
+    fireEvent.click(screen.getAllByRole('radio', { name: /communication/i })[3]);
+    fireEvent.click(screen.getAllByRole('radio', { name: /timeliness/i })[2]);
+    fireEvent.click(screen.getByText('Submit Signed Review'));
+
+    await waitFor(() => expect(mockProps.onSubmit).toHaveBeenCalled());
+    expect(mockProps.onSubmit.mock.calls[0][0].signature).toBeUndefined();
   });
 
   it('disables submit when wallet not connected', () => {
@@ -170,7 +192,7 @@ describe('ProjectReviewModal', () => {
     fireEvent.click(screen.getAllByRole('radio', { name: /timeliness/i })[2]);
 
     // Mock signing to be slow
-    (signTransaction as any).mockImplementation(() => new Promise(resolve => setTimeout(() => resolve('signed-xdr'), 1000)));
+    (signMessage as any).mockImplementation(() => new Promise(resolve => setTimeout(() => resolve({ signedMessage: 'c2lnbmVk' }), 1000)));
 
     fireEvent.click(screen.getByText('Submit Signed Review'));
 

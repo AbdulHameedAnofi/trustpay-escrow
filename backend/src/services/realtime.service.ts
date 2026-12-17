@@ -1,5 +1,12 @@
+import { randomUUID } from 'crypto';
 import { Response } from 'express';
+import type { Redis } from 'ioredis';
+import { env } from '../config/env.js';
+import { redisCache } from '../config/redis.js';
 import { logger } from '../shared/utils/logger.js';
+
+export const SSE_USER_CHANNEL = 'trustpay:sse:user';
+export const SSE_PROJECT_CHANNEL = 'trustpay:sse:project';
 
 export interface RealtimeEventData {
   event: string;
@@ -7,11 +14,35 @@ export interface RealtimeEventData {
   timestamp: string;
 }
 
+export interface PubSubEnvelope {
+  instanceId: string;
+  target: string;
+  event: string;
+  data: any;
+}
+
+export interface PubSubBus {
+  publish(channel: string, message: string): Promise<number | void> | number | void;
+  subscribe(channel: string, handler: (message: string) => void): Promise<void> | void;
+  unsubscribe?(channel: string, handler?: (message: string) => void): Promise<void> | void;
+  disconnect?(): Promise<void> | void;
+}
+
+export interface RealtimeServiceOptions {
+  instanceId?: string;
+  pubSub?: PubSubBus;
+  /** When false, skips automatic Redis Pub/Sub wiring even if REDIS_URL is configured. */
+  autoConnectRedis?: boolean;
+}
+
 /**
  * Real-Time Server-Sent Events (SSE) Push Gateway
  * Manages low-latency real-time connections for user notifications and project chat/on-chain events.
+ * Supports horizontal multi-instance fan-out over Redis Pub/Sub when REDIS_URL is configured,
+ * falling back seamlessly to single-node in-memory delivery when Redis is disabled.
  */
 export class RealtimeService {
+  private static readonly MAX_USER_STREAMS = 5;
   // Map of recipientAddress (uppercase) -> Set of active Express Response streams
   private userStreams: Map<string, Set<Response>> = new Map();
 
@@ -19,9 +50,132 @@ export class RealtimeService {
   private projectStreams: Map<string, Set<Response>> = new Map();
 
   private heartbeatInterval: NodeJS.Timeout | null = null;
+  private readonly instanceId: string;
+  private pubSub: PubSubBus | null = null;
+  private redisSubscriber: Redis | null = null;
+  private pubSubHandlers: Map<string, (message: string) => void> = new Map();
 
-  constructor() {
+  constructor(options: RealtimeServiceOptions = {}) {
+    this.instanceId = options.instanceId || randomUUID();
     this.startHeartbeat();
+
+    if (options.pubSub) {
+      this.attachPubSub(options.pubSub);
+    } else if (options.autoConnectRedis !== false && env.redisUrl) {
+      this.initRedisBackplane();
+    }
+  }
+
+  public getInstanceId(): string {
+    return this.instanceId;
+  }
+
+  public isPubSubEnabled(): boolean {
+    return this.pubSub !== null;
+  }
+
+  private attachPubSub(bus: PubSubBus): void {
+    this.pubSub = bus;
+
+    const userHandler = (raw: string) => this.handleIncomingPubSub('user', raw);
+    const projectHandler = (raw: string) => this.handleIncomingPubSub('project', raw);
+
+    this.pubSubHandlers.set(SSE_USER_CHANNEL, userHandler);
+    this.pubSubHandlers.set(SSE_PROJECT_CHANNEL, projectHandler);
+
+    Promise.resolve(bus.subscribe(SSE_USER_CHANNEL, userHandler)).catch((err) => {
+      logger.warn(`[RealtimeService] Failed to subscribe to ${SSE_USER_CHANNEL}: ${err?.message || err}`);
+    });
+    Promise.resolve(bus.subscribe(SSE_PROJECT_CHANNEL, projectHandler)).catch((err) => {
+      logger.warn(`[RealtimeService] Failed to subscribe to ${SSE_PROJECT_CHANNEL}: ${err?.message || err}`);
+    });
+  }
+
+  private initRedisBackplane(): void {
+    const sub = redisCache.createSubscriberClient();
+    if (!sub) return;
+
+    this.redisSubscriber = sub;
+    const channelHandlers = new Map<string, (message: string) => void>();
+
+    sub.on('message', (channel: string, message: string) => {
+      const handler = channelHandlers.get(channel);
+      if (handler) {
+        handler(message);
+      }
+    });
+
+    const redisBus: PubSubBus = {
+      publish: (channel, message) => redisCache.publish(channel, message),
+      subscribe: async (channel, handler) => {
+        channelHandlers.set(channel, handler);
+        if (sub.status === 'wait') {
+          await sub.connect();
+        }
+        await sub.subscribe(channel);
+      },
+      unsubscribe: async (channel) => {
+        channelHandlers.delete(channel);
+        if (sub.status === 'ready') {
+          await sub.unsubscribe(channel);
+        }
+      },
+      disconnect: async () => {
+        channelHandlers.clear();
+        try {
+          if (sub.status === 'ready') {
+            await sub.unsubscribe(SSE_USER_CHANNEL, SSE_PROJECT_CHANNEL);
+          }
+          await sub.quit();
+        } catch {
+          sub.disconnect();
+        }
+      },
+    };
+
+    this.attachPubSub(redisBus);
+    logger.info(`[RealtimeService] Redis Pub/Sub backplane initialized (instance: ${this.instanceId})`);
+  }
+
+  private handleIncomingPubSub(kind: 'user' | 'project', raw: string): void {
+    try {
+      const envelope = JSON.parse(raw) as PubSubEnvelope;
+      if (!envelope || typeof envelope !== 'object') return;
+      // Ignore messages originated by this replica to prevent duplicate delivery / echo loops
+      if (envelope.instanceId === this.instanceId) {
+        return;
+      }
+
+      if (kind === 'user') {
+        this.deliverToLocalUser(envelope.target, envelope.event, envelope.data);
+      } else {
+        this.deliverToLocalProject(envelope.target, envelope.event, envelope.data);
+      }
+    } catch (err: any) {
+      logger.warn(`[RealtimeService] Failed to parse Pub/Sub message on ${kind} channel: ${err?.message || err}`);
+    }
+  }
+
+  private publishEnvelope(channel: string, target: string, event: string, data: any): void {
+    if (!this.pubSub) return;
+
+    const envelope: PubSubEnvelope = {
+      instanceId: this.instanceId,
+      target,
+      event,
+      data,
+    };
+
+    try {
+      const result = this.pubSub.publish(channel, JSON.stringify(envelope));
+      if (result && typeof (result as Promise<unknown>).catch === 'function') {
+        (result as Promise<unknown>).catch((err: any) => {
+          logger.warn(`[RealtimeService] Pub/Sub publish failed on ${channel}: ${err?.message || err}`);
+        });
+      }
+    } catch (err: any) {
+      logger.warn(`[RealtimeService] Pub/Sub publish threw on ${channel}: ${err?.message || err}`);
+    }
   }
 
   /**
@@ -48,6 +202,40 @@ export class RealtimeService {
     }
   }
 
+  /**
+   * Gracefully shuts down heartbeat timers, Redis Pub/Sub subscriber connections, and local streams.
+   */
+  public async shutdown(): Promise<void> {
+    this.stopHeartbeat();
+
+    const bus = this.pubSub;
+    this.pubSub = null;
+
+    if (bus) {
+      for (const [channel, handler] of this.pubSubHandlers.entries()) {
+        if (bus.unsubscribe) {
+          try {
+            await bus.unsubscribe(channel, handler);
+          } catch (err: any) {
+            logger.warn(`[RealtimeService] Failed to unsubscribe from ${channel}: ${err?.message || err}`);
+          }
+        }
+      }
+      this.pubSubHandlers.clear();
+
+      if (bus.disconnect) {
+        try {
+          await bus.disconnect();
+        } catch (err: any) {
+          logger.warn(`[RealtimeService] Failed to disconnect Pub/Sub bus: ${err?.message || err}`);
+        }
+      }
+    }
+
+    this.redisSubscriber = null;
+    this.reset();
+  }
+
   private sendHeartbeat(): void {
     const heartbeatComment = `: keep-alive\n\n`;
 
@@ -56,7 +244,7 @@ export class RealtimeService {
       for (const res of Array.from(clients)) {
         try {
           res.write(heartbeatComment);
-        } catch (err) {
+        } catch {
           clients.delete(res);
         }
       }
@@ -70,7 +258,7 @@ export class RealtimeService {
       for (const res of Array.from(clients)) {
         try {
           res.write(heartbeatComment);
-        } catch (err) {
+        } catch {
           clients.delete(res);
         }
       }
@@ -88,9 +276,14 @@ export class RealtimeService {
     if (!this.userStreams.has(key)) {
       this.userStreams.set(key, new Set());
     }
-    this.userStreams.get(key)!.add(res);
+    const clients = this.userStreams.get(key)!;
+    if (clients.size >= RealtimeService.MAX_USER_STREAMS) {
+      res.status(429).json({ error: 'Too many realtime connections for this user' });
+      return;
+    }
+    clients.add(res);
 
-    logger.info(`[RealtimeService] User connected to SSE stream: ${key} (connections: ${this.userStreams.get(key)!.size})`);
+    logger.info(`[RealtimeService] User connected to SSE stream: ${key} (connections: ${clients.size})`);
 
     // Setup standard SSE headers
     res.writeHead(200, {
@@ -172,10 +365,7 @@ export class RealtimeService {
     }
   }
 
-  /**
-   * Broadcasts an event to all active streams for a specific user.
-   */
-  public broadcastToUser(address: string, event: string, data: any): number {
+  private deliverToLocalUser(address: string, event: string, data: any): number {
     const key = address.trim().toUpperCase();
     const clients = this.userStreams.get(key);
     if (!clients || clients.size === 0) {
@@ -187,17 +377,14 @@ export class RealtimeService {
       try {
         this.sendEventToResponse(res, event, data);
         sent++;
-      } catch (err) {
+      } catch {
         clients.delete(res);
       }
     }
     return sent;
   }
 
-  /**
-   * Broadcasts an event to all active streams in a project channel.
-   */
-  public broadcastToProject(projectId: string, event: string, data: any): number {
+  private deliverToLocalProject(projectId: string, event: string, data: any): number {
     const key = projectId.trim();
     const clients = this.projectStreams.get(key);
     if (!clients || clients.size === 0) {
@@ -209,10 +396,30 @@ export class RealtimeService {
       try {
         this.sendEventToResponse(res, event, data);
         sent++;
-      } catch (err) {
+      } catch {
         clients.delete(res);
       }
     }
+    return sent;
+  }
+
+  /**
+   * Broadcasts an event to all active streams for a specific user (locally and across Redis replicas).
+   */
+  public broadcastToUser(address: string, event: string, data: any): number {
+    const key = address.trim().toUpperCase();
+    const sent = this.deliverToLocalUser(key, event, data);
+    this.publishEnvelope(SSE_USER_CHANNEL, key, event, data);
+    return sent;
+  }
+
+  /**
+   * Broadcasts an event to all active streams in a project channel (locally and across Redis replicas).
+   */
+  public broadcastToProject(projectId: string, event: string, data: any): number {
+    const key = projectId.trim();
+    const sent = this.deliverToLocalProject(key, event, data);
+    this.publishEnvelope(SSE_PROJECT_CHANNEL, key, event, data);
     return sent;
   }
 
@@ -223,6 +430,8 @@ export class RealtimeService {
 
   public getStats() {
     return {
+      instanceId: this.instanceId,
+      pubSubEnabled: this.pubSub !== null,
       activeUserChannels: this.userStreams.size,
       activeProjectChannels: this.projectStreams.size,
       totalUserConnections: Array.from(this.userStreams.values()).reduce((acc, set) => acc + set.size, 0),
@@ -237,4 +446,3 @@ export class RealtimeService {
 }
 
 export const realtimeService = new RealtimeService();
-

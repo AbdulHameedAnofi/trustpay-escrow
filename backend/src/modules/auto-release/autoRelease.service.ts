@@ -1,80 +1,40 @@
-import { supabase } from '../../config/supabase.js';
+import { randomUUID } from 'crypto';
 import { logger } from '../../shared/utils/logger.js';
-import { createNotification } from '../notifications/notification.service.js';
+import { buildProjectLink, createNotification } from '../notifications/notification.service.js';
 
-async function enrichMilestonesWithProjects(milestones: any[]): Promise<any[]> {
-  if (!milestones || milestones.length === 0) return [];
+export const checkAndProcessTimelockReminders = async (
+  options?: AutoReleaseLockOptions
+): Promise<boolean> => {
+  const lockManager = options?.lockManager ?? distributedLock;
+  const lockKey = options?.lockKey ?? AUTO_RELEASE_LOCK_KEY;
+  const lockTtlMs = options?.lockTtlMs ?? DEFAULT_LOCK_TTL_MS;
+  const ownerToken = options?.ownerToken ?? randomUUID();
 
-  const projectIds = [...new Set(milestones.map((m) => m.project_id).filter(Boolean))];
-  if (projectIds.length === 0) return milestones;
-
-  const { data: projects, error: pErr } = await supabase
-    .from('projects')
-    .select('id, title, client_id, freelancer_id')
-    .in('id', projectIds);
-
-  if (pErr || !projects) {
-    logger.error('Error fetching projects for milestones enrichment:', pErr);
-    return milestones;
+  const lease = await lockManager.acquireOrRenew(lockKey, ownerToken, lockTtlMs);
+  if (!lease) {
+    return false;
   }
 
-  const userIds = [...new Set(projects.flatMap((p) => [p.client_id, p.freelancer_id]).filter(Boolean))];
-  let usersMap: Record<string, string> = {};
-
-  if (userIds.length > 0) {
-    const { data: users, error: uErr } = await supabase
-      .from('users')
-      .select('id, stellar_address')
-      .in('id', userIds);
-
-    if (!uErr && users) {
-      for (const u of users) {
-        usersMap[u.id] = u.stellar_address;
-      }
-    }
-  }
-
-  const projectsMap: Record<string, any> = {};
-  for (const proj of projects) {
-    projectsMap[proj.id] = {
-      ...proj,
-      client: proj.client_id ? { stellar_address: usersMap[proj.client_id] } : null,
-      freelancer: proj.freelancer_id ? { stellar_address: usersMap[proj.freelancer_id] } : null,
-    };
-  }
-
-  return milestones.map((m) => ({
-    ...m,
-    projects: projectsMap[m.project_id] || null,
-  }));
-}
-
-export const checkAndProcessTimelockReminders = async (): Promise<void> => {
   try {
-    const { data: rawMilestones, error } = await supabase
-      .from('milestones')
-      .select('*')
-      .eq('status', 'submitted')
-      .not('submitted_at', 'is', null);
+    const { data: activeMilestones, error } = await milestoneRepository.findSubmittedForReminders();
 
     if (error) {
       if (error.message?.includes('column') || error.message?.includes('does not exist')) {
-        logger.warn('Timelock reminder skipped: milestones.submitted_at column missing in Supabase schema.');
+        logger.warn('Timelock reminder skipped: milestones.submitted_at column missing in schema.');
       } else {
         logger.error('Error fetching active submitted milestones for reminders:', error);
       }
-      return;
+      return true;
     }
 
-    if (!rawMilestones || rawMilestones.length === 0) {
-      return;
+    if (!activeMilestones || activeMilestones.length === 0) {
+      return true;
     }
-
-    const activeMilestones = await enrichMilestonesWithProjects(rawMilestones);
 
     const now = Date.now();
 
     for (const milestone of activeMilestones) {
+      if (!milestone.submitted_at) continue;
       const submittedAtMs = new Date(milestone.submitted_at).getTime();
       const daysElapsed = Math.floor((now - submittedAtMs) / (1000 * 60 * 60 * 24));
       const lastReminderDay = milestone.last_reminder_day || 0;
@@ -113,55 +73,61 @@ export const checkAndProcessTimelockReminders = async (): Promise<void> => {
           type: 'milestone_submitted',
           title,
           message,
-          link: `/projects?id=${milestone.project_id}`,
+          link: buildProjectLink(milestone.project_id),
         });
 
-        await supabase
-          .from('milestones')
-          .update({ last_reminder_day: targetReminderDay })
-          .eq('id', milestone.id);
+        await milestoneRepository.updateLastReminderDay(milestone.id, targetReminderDay);
 
         logger.info(`Sent Day ${targetReminderDay} timelock reminder to client for milestone ${milestone.id}`);
       }
     }
+    return true;
   } catch (err: any) {
     logger.error('Unexpected error in timelock reminder service:', err);
+    return true;
+  } finally {
+    // If no persistent ownerToken was supplied, release the one-shot lock immediately
+    if (!options?.ownerToken) {
+      await lockManager.release(lease);
+    }
   }
 };
 
-export const checkAndProcessAutoReleases = async (): Promise<void> => {
+export const checkAndProcessAutoReleases = async (
+  options?: AutoReleaseLockOptions
+): Promise<boolean> => {
+  const lockManager = options?.lockManager ?? distributedLock;
+  const lockKey = options?.lockKey ?? AUTO_RELEASE_LOCK_KEY;
+  const lockTtlMs = options?.lockTtlMs ?? DEFAULT_LOCK_TTL_MS;
+  const ownerToken = options?.ownerToken ?? randomUUID();
+
+  const lease = await lockManager.acquireOrRenew(lockKey, ownerToken, lockTtlMs);
+  if (!lease) {
+    return false;
+  }
+
   try {
     const nowIso = new Date().toISOString();
-
-    const { data: rawMilestones, error } = await supabase
-      .from('milestones')
-      .select('*')
-      .eq('status', 'submitted')
-      .lte('auto_release_at', nowIso);
+    const { data: expiredMilestones, error } = await milestoneRepository.findExpiredForAutoRelease(nowIso);
 
     if (error) {
       if (error.message?.includes('column') || error.message?.includes('does not exist')) {
-        logger.warn('Auto-release worker skipped: milestones.auto_release_at column missing in Supabase schema.');
+        logger.warn('Auto-release worker skipped: milestones.auto_release_at column missing in schema.');
       } else {
         logger.error('Error fetching expired auto-release milestones:', error);
       }
-      return;
+      return true;
     }
 
-    if (!rawMilestones || rawMilestones.length === 0) {
-      return;
+    if (!expiredMilestones || expiredMilestones.length === 0) {
+      return true;
     }
-
-    const expiredMilestones = await enrichMilestonesWithProjects(rawMilestones);
 
     logger.info(`Found ${expiredMilestones.length} milestone(s) ready for auto-release.`);
 
     for (const milestone of expiredMilestones) {
       try {
-        const { error: updateErr } = await supabase
-          .from('milestones')
-          .update({ status: 'approved' })
-          .eq('id', milestone.id);
+        const { error: updateErr } = await milestoneRepository.markApproved(milestone.id);
 
         if (updateErr) {
           logger.error(`Failed to auto-release milestone ${milestone.id}:`, updateErr);
@@ -182,7 +148,7 @@ export const checkAndProcessAutoReleases = async (): Promise<void> => {
             type: 'milestone_approved',
             title: 'Milestone Auto-Released! ⏳💰',
             message: `The 7-day review timelock for milestone '${milestone.title}' on '${projectTitle}' has expired. Escrow funds can now be released directly on-chain!`,
-            link: `/projects?id=${milestone.project_id}`,
+            link: buildProjectLink(milestone.project_id),
           });
         }
 
@@ -194,26 +160,111 @@ export const checkAndProcessAutoReleases = async (): Promise<void> => {
             type: 'milestone_approved',
             title: 'Milestone Timelock Expired',
             message: `Milestone '${milestone.title}' for project '${projectTitle}' was auto-released after the 7-day review period expired.`,
-            link: `/projects?id=${milestone.project_id}`,
+            link: buildProjectLink(milestone.project_id),
           });
         }
       } catch (itemErr) {
         logger.error(`Error processing milestone auto-release for ${milestone.id}:`, itemErr);
       }
     }
+    return true;
   } catch (err: any) {
     logger.error('Unexpected error in auto-release service:', err);
+    return true;
+  } finally {
+    if (!options?.ownerToken) {
+      await lockManager.release(lease);
+    }
   }
 };
 
-export const startAutoReleaseWorker = (intervalMs: number = 5 * 60 * 1000): NodeJS.Timeout => {
-  logger.info(`Starting Auto-Release Timelock worker & daily reminder checks (every ${intervalMs / 1000}s)...`);
-  
-  checkAndProcessTimelockReminders();
-  checkAndProcessAutoReleases();
+/**
+ * Leader-elected background worker that runs timelock reminder and auto-release cycles.
+ * Only one replica holds the distributed lease at any moment; standbys take over within one lease TTL.
+ */
+export class AutoReleaseWorker {
+  private readonly intervalMs: number;
+  private readonly lockManager: DistributedLockManager;
+  private readonly lockKey: string;
+  private readonly lockTtlMs: number;
+  private readonly ownerToken: string;
+  private timer: NodeJS.Timeout | null = null;
+  private activeLease: LockLease | null = null;
 
-  return setInterval(async () => {
-    await checkAndProcessTimelockReminders();
-    await checkAndProcessAutoReleases();
-  }, intervalMs);
+  constructor(options?: {
+    intervalMs?: number;
+    lockManager?: DistributedLockManager;
+    lockKey?: string;
+    lockTtlMs?: number;
+    ownerToken?: string;
+  }) {
+    this.intervalMs = options?.intervalMs ?? 5 * 60 * 1000;
+    this.lockManager = options?.lockManager ?? distributedLock;
+    this.lockKey = options?.lockKey ?? AUTO_RELEASE_LOCK_KEY;
+    this.lockTtlMs = options?.lockTtlMs ?? Math.max(this.intervalMs * 2, 10000);
+    this.ownerToken = options?.ownerToken ?? randomUUID();
+  }
+
+  public async runTick(): Promise<boolean> {
+    const lease = await this.lockManager.acquireOrRenew(
+      this.lockKey,
+      this.ownerToken,
+      this.lockTtlMs
+    );
+    if (!lease) {
+      this.activeLease = null;
+      return false;
+    }
+    this.activeLease = lease;
+
+    const lockOpts: AutoReleaseLockOptions = {
+      lockManager: this.lockManager,
+      lockKey: this.lockKey,
+      lockTtlMs: this.lockTtlMs,
+      ownerToken: this.ownerToken,
+    };
+
+    await checkAndProcessTimelockReminders(lockOpts);
+    await checkAndProcessAutoReleases(lockOpts);
+    return true;
+  }
+
+  public start(): NodeJS.Timeout {
+    if (this.timer) return this.timer;
+    logger.info(
+      `Starting Auto-Release Timelock worker & daily reminder checks (every ${this.intervalMs / 1000}s)...`
+    );
+
+    void this.runTick();
+
+    this.timer = setInterval(async () => {
+      await this.runTick();
+    }, this.intervalMs);
+
+    if (typeof this.timer.unref === 'function') {
+      this.timer.unref();
+    }
+
+    return this.timer;
+  }
+
+  public async stop(): Promise<void> {
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
+    if (this.activeLease) {
+      const lease = this.activeLease;
+      this.activeLease = null;
+      await this.lockManager.release(lease);
+    }
+  }
+}
+
+export const startAutoReleaseWorker = (
+  intervalMs: number = 5 * 60 * 1000,
+  options?: { lockManager?: DistributedLockManager; lockKey?: string; lockTtlMs?: number }
+): NodeJS.Timeout => {
+  const worker = new AutoReleaseWorker({ intervalMs, ...options });
+  return worker.start();
 };

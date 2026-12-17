@@ -109,6 +109,57 @@ Generate a presigned upload URL or upload file attachments for milestone deliver
 
 ---
 
+### 1.4 Review & Reputation Endpoints
+
+#### `POST /api/projects/:id/reviews`
+Requires a session. The client and the freelancer of a `completed` project may each submit one review of the other.
+
+**Request Body:**
+```json
+{
+  "rating": 5,
+  "comment": "Great work",
+  "skills": ["Smart Contract Development"],
+  "signature": "<optional base64 or hex Ed25519 signature>"
+}
+```
+Instead of `rating`, send `quality`, `communication` and `timeliness` (integers 1-5); the overall rating is their mean rounded to one decimal.
+
+`signature` covers the UTF-8 bytes of this JSON, without whitespace and with keys in this order, signed directly or via SEP-53 (`signMessage`). `comment` and `skills` are trimmed first, and a missing comment is `""`:
+```json
+{"project_id":"...","reviewer":"G...","reviewee":"G...","rating":5,"comment":"Great work","skills":["Smart Contract Development"]}
+```
+
+| Status | Reason |
+|---|---|
+| `400` | Invalid body or signature, or the project is not completed |
+| `403` | Caller is not the project's client or freelancer |
+| `409` | Caller already reviewed this project |
+
+#### `GET /api/projects/:id/reviews`
+Returns `{ "reviews": [...] }`. Private projects return `404` to non-participants. `verified` marks signed reviews.
+
+#### `GET /api/users/:address/reputation`
+Returns `{ "reputation": { ... } }` with `average_rating` (`null` without reviews), `review_count`, `completed_escrows`, `disputed_escrows`, `total_escrows`, `total_settled_volume` (nominal sum across tokens), `settled_volume_by_token`, `total_volume_usdc` and `reviews`. Reviews of private projects count towards the average but are not listed.
+
+---
+
+### 1.5 Dispute Endpoints
+
+All endpoints require a session.
+
+| Endpoint | Allowed callers | Notes |
+|---|---|---|
+| `POST /api/disputes` | Project client, freelancer | Body: `project_id`, `reason`, optional `milestone_id`. One open dispute per project. |
+| `GET /api/disputes` | Any session | Query: `status` (`open`/`resolved`), `page`, `limit`. Platform arbiters see every dispute, others only those on their projects. |
+| `GET /api/disputes/:id` | Participants, arbiters | Includes `evidence` and participant addresses. |
+| `POST /api/disputes/:id/evidence` | Project client, freelancer | Body: `file_name`, `file_url` (`http(s)://` or `ipfs://`), optional `file_type`, `file_size`, `content_hash`, `description`. |
+| `PATCH /api/disputes/:id/resolve` | Assigned or platform arbiter | Body: `resolution_details`. Parties to the dispute are rejected even if they hold the arbiter role. |
+
+Resolving through the API records the ruling. The project stays `disputed` until the settlement is indexed on-chain (`project.resolved` or `dispute.timeout`), which also closes any dispute that is still open.
+
+---
+
 ## 2. Soroban Smart Contract Interface (Rust / WASM)
 
 **Contract Module:** `contracts/trustpay-escrow/src/lib.rs`

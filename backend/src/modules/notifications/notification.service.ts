@@ -17,6 +17,10 @@ export interface CreateNotificationInput {
   link?: string;
 }
 
+export function buildProjectLink(projectId: string): string {
+  return `/projects/${projectId}`;
+}
+
 export async function createNotification(input: CreateNotificationInput) {
   try {
     if (!input.recipient_address || !input.title || !input.message) {
@@ -68,23 +72,30 @@ export async function createNotification(input: CreateNotificationInput) {
 export async function getUserNotifications(recipientAddress: string, limit = 50) {
   const canonical = canonicalAddress(recipientAddress);
   try {
+    const boundedLimit = Math.min(Math.max(Number(limit) || 50, 1), 100);
     const { data: notifications, error } = await supabase
       .from('notifications')
       .select('*')
       .eq('recipient_address', canonical)
       .order('created_at', { ascending: false })
-      .limit(limit);
+      .limit(boundedLimit);
 
     if (error) {
       logger.error(`Error fetching notifications for ${recipientAddress}:`, error);
       throw error;
     }
 
-    const unreadCount = (notifications || []).filter((n) => !n.is_read).length;
+    const { count: unreadCount, error: countError } = await supabase
+      .from('notifications')
+      .select('id', { count: 'exact', head: true })
+      .eq('recipient_address', recipientAddress)
+      .eq('is_read', false);
+
+    if (countError) throw countError;
 
     return {
       notifications: notifications || [],
-      unreadCount,
+      unreadCount: unreadCount ?? 0,
     };
   } catch (err) {
     logger.error('Unexpected error fetching user notifications:', err);

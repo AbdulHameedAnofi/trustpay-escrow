@@ -1959,13 +1959,16 @@ export default function ProjectDetailsPage() {
         revieweeRole={reviewContext?.revieweeRole || 'freelancer'}
         reviewerRole={reviewContext?.reviewerRole || 'client'}
         onSubmit={async (review) => {
-          // In a real implementation, this would call the API
           const apiUrl = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3001';
-          await fetch(`${apiUrl}/api/projects/${projectId}/reviews`, {
+          const res = await authFetch(`${apiUrl}/api/projects/${projectId}/reviews`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(review),
           });
+          if (!res.ok) {
+            const body = await res.json().catch(() => null);
+            throw new Error(body?.error || 'Failed to submit review');
+          }
           setShowReviewModal(false);
           setReviewContext(null);
           toast.success('Review submitted successfully!');

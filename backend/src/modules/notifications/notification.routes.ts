@@ -6,13 +6,13 @@ import {
   markAllAsReadHandler,
   deleteNotificationHandler,
 } from './notification.controller.js';
-import { authenticate } from '../../shared/middleware/auth.js';
+import { authenticate, authenticateSse } from '../../shared/middleware/auth.js';
 
 const router = Router();
 
 // Real-Time Push Gateway (SSE) endpoints (placed before /:address to prevent path param collision)
-router.get('/stream', authenticate, streamNotificationsHandler);
-router.get('/stream/:address', authenticate, streamNotificationsHandler);
+router.get('/stream', authenticateSse, streamNotificationsHandler);
+router.get('/stream/:address', authenticateSse, streamNotificationsHandler);
 
 // Protected Notification CRUD endpoints
 router.get('/:address', authenticate, getNotificationsHandler);

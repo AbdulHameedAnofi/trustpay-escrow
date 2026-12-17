@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import { getProjects, createProject, getProjectById, updateProject } from './project.controller.js';
+import { createReview, getProjectReviews } from '../reviews/review.controller.js';
 import { cacheMiddleware, invalidateCache } from '../../shared/middleware/cache.js';
 import { authenticate, optionalAuthenticate } from '../../shared/middleware/auth.js';
 
@@ -32,5 +33,9 @@ router.patch(
   },
   updateProject
 );
+
+// Mutual reviews on completed escrows (#356)
+router.get('/:id/reviews', optionalAuthenticate, getProjectReviews);
+router.post('/:id/reviews', authenticate, createReview);
 
 export default router;
