@@ -1,6 +1,11 @@
 import { supabase } from '../../config/supabase.js';
 import { logger } from '../../shared/utils/logger.js';
 import { realtimeService } from '../../services/realtime.service.js';
+import { normalizeStellarAddress } from '../../shared/utils/validators.js';
+
+function canonicalAddress(address: string): string {
+  return normalizeStellarAddress(address) ?? address.trim().toUpperCase();
+}
 
 export interface CreateNotificationInput {
   recipient_address: string;
@@ -19,12 +24,15 @@ export async function createNotification(input: CreateNotificationInput) {
       return null;
     }
 
+    const recipientAddress = canonicalAddress(input.recipient_address);
+    const senderAddress = input.sender_address ? canonicalAddress(input.sender_address) : null;
+
     const { data, error } = await supabase
       .from('notifications')
       .insert([
         {
-          recipient_address: input.recipient_address,
-          sender_address: input.sender_address || null,
+          recipient_address: recipientAddress,
+          sender_address: senderAddress,
           project_id: input.project_id || null,
           type: input.type,
           title: input.title,
@@ -41,11 +49,11 @@ export async function createNotification(input: CreateNotificationInput) {
       return null;
     }
 
-    logger.info(`Notification created successfully for recipient ${input.recipient_address}: ${input.title}`);
+    logger.info(`Notification created successfully for recipient ${recipientAddress}: ${input.title}`);
 
     // Push notification in real time to connected SSE clients for this user
     try {
-      realtimeService.broadcastToUser(input.recipient_address, 'notification', data);
+      realtimeService.broadcastToUser(recipientAddress, 'notification', data);
     } catch (sseErr) {
       logger.warn('Failed to broadcast notification via SSE:', sseErr);
     }
@@ -58,11 +66,12 @@ export async function createNotification(input: CreateNotificationInput) {
 }
 
 export async function getUserNotifications(recipientAddress: string, limit = 50) {
+  const canonical = canonicalAddress(recipientAddress);
   try {
     const { data: notifications, error } = await supabase
       .from('notifications')
       .select('*')
-      .eq('recipient_address', recipientAddress)
+      .eq('recipient_address', canonical)
       .order('created_at', { ascending: false })
       .limit(limit);
 

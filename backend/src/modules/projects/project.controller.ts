@@ -1,7 +1,11 @@
 import { Request, Response } from 'express';
 import { supabase } from '../../config/supabase.js';
 import { logger } from '../../shared/utils/logger.js';
-import { projectSchema } from '../../shared/utils/validators.js';
+import {
+  normalizeStellarAddress,
+  PROJECT_STATUSES,
+  projectSchema,
+} from '../../shared/utils/validators.js';
 import { AuthenticatedRequest } from '../../shared/middleware/auth.js';
 
 const getUserByAddress = async (address?: string) => {
@@ -14,12 +18,86 @@ const getUserByAddress = async (address?: string) => {
   return data || null;
 };
 
+export function sanitizeIlikeTerm(raw: string): string {
+  return raw.trim().replace(/[\\%_]/g, '\\$&');
+}
+
 export const getProjects = async (req: AuthenticatedRequest, res: Response): Promise<any> => {
   try {
     const page = Math.max(1, parseInt(req.query.page as string) || 1);
     const limit = Math.max(1, Math.min(100, parseInt(req.query.limit as string) || 6));
     const offset = (page - 1) * limit;
-    const clientAddress = req.query.client_address as string;
+
+    const rawClientAddress = req.query.client_address as string | undefined;
+    const rawFreelancerAddress = req.query.freelancer_address as string | undefined;
+    const q = req.query.q as string | undefined;
+    const category = req.query.category as string | undefined;
+    const status = req.query.status as string | undefined;
+    const token = req.query.token as string | undefined;
+    const rawMinBudget = req.query.min_budget as string | undefined;
+    const rawMaxBudget = req.query.max_budget as string | undefined;
+    const rawYieldEnabled = req.query.yield_enabled as string | undefined;
+    const sort = (req.query.sort as string | undefined) || 'newest';
+
+    let clientAddress: string | undefined;
+    if (rawClientAddress !== undefined && rawClientAddress.trim() !== '') {
+      const normalized = normalizeStellarAddress(rawClientAddress);
+      if (!normalized) {
+        return res.status(400).json({ error: 'Invalid client_address Stellar public key' });
+      }
+      clientAddress = normalized;
+    }
+
+    let freelancerAddress: string | undefined;
+    if (rawFreelancerAddress !== undefined && rawFreelancerAddress.trim() !== '') {
+      const normalized = normalizeStellarAddress(rawFreelancerAddress);
+      if (!normalized) {
+        return res.status(400).json({ error: 'Invalid freelancer_address Stellar public key' });
+      }
+      freelancerAddress = normalized;
+    }
+
+    if (status !== undefined && status !== '' && !PROJECT_STATUSES.includes(status as any)) {
+      return res.status(400).json({ error: 'Invalid status filter' });
+    }
+
+    let minBudget: number | undefined;
+    if (rawMinBudget !== undefined && rawMinBudget !== '') {
+      minBudget = Number(rawMinBudget);
+      if (!Number.isFinite(minBudget) || minBudget < 0) {
+        return res.status(400).json({ error: 'Invalid min_budget' });
+      }
+    }
+
+    let maxBudget: number | undefined;
+    if (rawMaxBudget !== undefined && rawMaxBudget !== '') {
+      maxBudget = Number(rawMaxBudget);
+      if (!Number.isFinite(maxBudget) || maxBudget < 0) {
+        return res.status(400).json({ error: 'Invalid max_budget' });
+      }
+    }
+
+    if (rawYieldEnabled !== undefined && rawYieldEnabled !== '' && rawYieldEnabled !== 'true' && rawYieldEnabled !== 'false') {
+      return res.status(400).json({ error: 'yield_enabled must be true or false' });
+    }
+
+    if (!['newest', 'budget_desc', 'budget_asc', 'deadline_asc'].includes(sort)) {
+      return res.status(400).json({ error: 'Invalid sort parameter' });
+    }
+
+    const emptyPage = () =>
+      res.json({
+        projects: [],
+        pagination: {
+          page,
+          limit,
+          totalProjects: 0,
+          totalPages: 1,
+          hasNextPage: false,
+          hasPrevPage: false,
+        },
+      });
+
     const authUser = await getUserByAddress(req.user?.stellar_address);
 
     let query = supabase
@@ -44,22 +122,58 @@ export const getProjects = async (req: AuthenticatedRequest, res: Response): Pro
       if (user && user.id) {
         query = query.eq('client_id', user.id);
       } else {
-        return res.json({
-          projects: [],
-          pagination: {
-            page,
-            limit,
-            totalProjects: 0,
-            totalPages: 1,
-            hasNextPage: false,
-            hasPrevPage: false,
-          },
-        });
+        return emptyPage();
       }
     }
 
+    if (freelancerAddress) {
+      const { data: freelancerUser } = await supabase
+        .from('users')
+        .select('id')
+        .eq('stellar_address', freelancerAddress)
+        .single();
+
+      if (freelancerUser && freelancerUser.id) {
+        query = query.eq('freelancer_id', freelancerUser.id);
+      } else {
+        return emptyPage();
+      }
+    }
+
+    if (q && q.trim() !== '') {
+      const safeQ = sanitizeIlikeTerm(q);
+      query = query.or(`title.ilike.%${safeQ}%,description.ilike.%${safeQ}%`);
+    }
+    if (category && category.trim() !== '') {
+      query = query.eq('category', category.trim());
+    }
+    if (status && status !== '') {
+      query = query.eq('status', status);
+    }
+    if (token && token.trim() !== '') {
+      query = query.eq('token', token.trim().toUpperCase());
+    }
+    if (minBudget !== undefined) {
+      query = query.gte('budget', minBudget);
+    }
+    if (maxBudget !== undefined) {
+      query = query.lte('budget', maxBudget);
+    }
+    if (rawYieldEnabled === 'true' || rawYieldEnabled === 'false') {
+      query = query.eq('yield_enabled', rawYieldEnabled === 'true');
+    }
+
+    const orderSpec =
+      sort === 'budget_desc'
+        ? { column: 'budget', ascending: false }
+        : sort === 'budget_asc'
+          ? { column: 'budget', ascending: true }
+          : sort === 'deadline_asc'
+            ? { column: 'deadline', ascending: true }
+            : { column: 'created_at', ascending: false };
+
     const { data: projects, count, error: pError } = await query
-      .order('created_at', { ascending: false })
+      .order(orderSpec.column, { ascending: orderSpec.ascending })
       .range(offset, offset + limit - 1);
 
     if (pError) {
